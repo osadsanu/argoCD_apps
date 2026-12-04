@@ -3,7 +3,7 @@
 # Declare variables to be passed into your templates.
 # Chart version registered in the PCAI helm registry (used by the EzAppConfig wrapper).
 # Must match the version PCAI can resolve for the chart referenced in EzAppConfig .spec.name.
-chartVersion: "0.1.1"
+chartVersion: "0.1.2"
 
 ezua:
   virtualService:
@@ -125,3 +125,20 @@ nodeSelector: {}
 tolerations: []
 
 affinity: {}
+
+# PostSync hook that keeps only chartVersion of this chart in ChartMuseum.
+chartMuseumSync:
+  enabled: true
+  url: http://chartmuseum.ez-chartmuseum-ns.svc.cluster.local:8080
+  image: alpine/helm:3
+  # Optional Secret containing a "user:password" value for ChartMuseum basic auth.
+  auth:
+    existingSecret: ""
+    key: userpass
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 250m
+      memory: 256Mi

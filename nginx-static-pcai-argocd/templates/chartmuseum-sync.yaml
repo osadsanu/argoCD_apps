@@ -1,0 +1,182 @@
+{{- if .Values.chartMuseumSync.enabled }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "nginx-static.fullname" . | trunc 45 | trimSuffix "-" }}-chartmuseum-sync
+  labels:
+    {{- include "nginx-static.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation,HookSucceeded
+spec:
+  backoffLimit: 1
+  activeDeadlineSeconds: 600
+  template:
+    metadata:
+      annotations:
+        sidecar.istio.io/inject: "false"
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: chartmuseum-sync
+          image: {{ .Values.chartMuseumSync.image | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            {{- toYaml .Values.chartMuseumSync.resources | nindent 12 }}
+          env:
+            - name: HOME
+              value: /tmp
+            - name: CM
+              value: {{ .Values.chartMuseumSync.url | quote }}
+            - name: CHART_NAME
+              value: {{ .Chart.Name | quote }}
+            - name: CHART_VERSION
+              value: {{ .Values.chartVersion | default .Chart.Version | quote }}
+            - name: CHART_APP_VERSION
+              value: {{ .Chart.AppVersion | quote }}
+            {{- with .Values.chartMuseumSync.auth.existingSecret }}
+            - name: CM_AUTH
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . | quote }}
+                  key: {{ $.Values.chartMuseumSync.auth.key | quote }}
+            {{- end }}
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              CM="${CM%/}"
+              WORK=/tmp/work
+              RESP="$WORK/resp"
+              mkdir -p "$WORK/out"
+
+              cm_curl() {
+                if [ -n "${CM_AUTH:-}" ]; then
+                  curl -sS -u "$CM_AUTH" "$@"
+                else
+                  curl -sS "$@"
+                fi
+              }
+
+              http_status() {
+                cm_curl -o "$RESP" -w '%{http_code}' "$@" || true
+              }
+
+              list_versions() {
+                code=$(http_status "$CM/api/charts/$CHART_NAME")
+                case "$code" in
+                  200)
+                    grep -oE '"version"[[:space:]]*:[[:space:]]*"[^"]*"' "$RESP" |
+                      sed -E 's/.*"([^"]*)"$/\1/'
+                    ;;
+                  404) ;;
+                  *)
+                    echo "ChartMuseum returned HTTP $code listing $CHART_NAME: $(cat "$RESP")" >&2
+                    return 1
+                    ;;
+                esac
+              }
+
+              refresh() {
+                VERSIONS=$(list_versions)
+              }
+
+              has_current() {
+                printf '%s\n' "$VERSIONS" | grep -qxF "$CHART_VERSION"
+              }
+
+              echo "Waiting for ChartMuseum at $CM"
+              tries=0
+              until [ "$(http_status "$CM/health")" = 200 ]; do
+                tries=$((tries + 1))
+                if [ "$tries" -ge 30 ]; then
+                  echo "ChartMuseum is unreachable" >&2
+                  exit 1
+                fi
+                sleep 5
+              done
+
+              refresh
+              echo "$CHART_NAME versions in ChartMuseum: $VERSIONS"
+
+              if ! has_current; then
+                BASE=$(printf '%s\n' "$VERSIONS" | sort -V | tail -n 1)
+                if [ -z "$BASE" ]; then
+                  echo "No $CHART_NAME package exists to build $CHART_VERSION from; import one first" >&2
+                  exit 1
+                fi
+
+                echo "Publishing $CHART_NAME $CHART_VERSION based on $BASE"
+                cm_curl -f -o "$WORK/base.tgz" "$CM/charts/$CHART_NAME-$BASE.tgz"
+                tar -xzf "$WORK/base.tgz" -C "$WORK"
+                helm package "$WORK/$CHART_NAME" \
+                  --version "$CHART_VERSION" \
+                  --app-version "$CHART_APP_VERSION" \
+                  --destination "$WORK/out"
+
+                code=$(http_status -X POST \
+                  --data-binary "@$WORK/out/$CHART_NAME-$CHART_VERSION.tgz" \
+                  "$CM/api/charts")
+                case "$code" in
+                  201|409) ;;
+                  *)
+                    echo "Chart upload failed with HTTP $code: $(cat "$RESP")" >&2
+                    exit 1
+                    ;;
+                esac
+
+                tries=0
+                while :; do
+                  refresh
+                  if has_current; then
+                    break
+                  fi
+                  tries=$((tries + 1))
+                  if [ "$tries" -ge 5 ]; then
+                    echo "$CHART_NAME $CHART_VERSION is not listed after upload; old versions were left untouched" >&2
+                    exit 1
+                  fi
+                  sleep 3
+                done
+              fi
+
+              printf '%s\n' "$VERSIONS" |
+                while IFS= read -r version; do
+                  [ -n "$version" ] || continue
+                  if [ "$version" != "$CHART_VERSION" ]; then
+                    code=$(http_status -X DELETE "$CM/api/charts/$CHART_NAME/$version")
+                    case "$code" in
+                      200|204|404) echo "Removed $CHART_NAME $version" ;;
+                      *)
+                        echo "Could not delete $CHART_NAME $version: HTTP $code $(cat "$RESP")" >&2
+                        exit 1
+                        ;;
+                    esac
+                  fi
+                done
+
+              tries=0
+              while :; do
+                refresh
+                if [ "$VERSIONS" = "$CHART_VERSION" ]; then
+                  break
+                fi
+                tries=$((tries + 1))
+                if [ "$tries" -ge 5 ]; then
+                  echo "Expected only $CHART_VERSION in ChartMuseum but found: $VERSIONS" >&2
+                  exit 1
+                fi
+                sleep 3
+              done
+              echo "ChartMuseum now serves only $CHART_NAME $CHART_VERSION"
+{{- end }}
